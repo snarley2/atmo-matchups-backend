@@ -4,7 +4,7 @@ import {migrateIdentityRows} from '../server/identity-migration.mjs';
 import {buildLeaderboard,productionWeekDates} from '../server/leaderboard.mjs';
 import {planStorePrompt} from '../server/store-prompt.mjs';
 import {validRepId} from '../server/rep-identity.mjs';
-import {registrationRep,hashPassword,checkPassword} from '../server/rep-accounts.mjs';
+import {registrationRep,approveRegistrationRows,hashPassword,checkPassword} from '../server/rep-accounts.mjs';
 import {fetchProductionSnapshots} from '../server/production-import.mjs';
 import {OFFICES} from '../offices.mjs';
 import {PRODUCTION_SOURCES} from '../production-sources.mjs';
@@ -20,10 +20,30 @@ test('empty Agents tab initializes with all four offices and non-login placehold
  for(const value of ['n/a','NA','N-A','UNKNOWN','NONE',''])assert.equal(validRepId(value),false);
  assert(validRepId('WXF-8470'));
 });
-test('registration links only unique office-scoped roster and hashes passwords',async()=>{
- assert.equal(registrationRep(agents,{repName:'Person, Example',office:agents[1].office}).repKey,'rep1');
- assert.throws(()=>registrationRep(agents,{repName:'Example Person',office:agents[0].office}),/production ID/);
- assert.throws(()=>registrationRep(agents,{repName:'Wrong Name',office:agents[1].office}),/match exactly/);
+test('ID registration matches one roster entry across offices and refuses duplicates',()=>{
+ const candidates=agents.map((agent,i)=>({...agent,repName:['Existing Person','Person, Example','Canyon Middle Smith','Other Person'][i]}));
+ const details={firstName:'Example',lastName:'Person',repId:'wxf-9876'};
+ const result=registrationRep(candidates,details);
+ assert.equal(result.agent.repKey,'rep1');assert.equal(result.repId,'WXF-9876');assert.equal(result.alreadyLinked,false);
+ assert.equal(registrationRep(candidates,{firstName:'Canyon',lastName:'Smith',repId:'ABC-1234'}).agent.repKey,'rep2');
+ assert.throws(()=>registrationRep(agents,details),/exactly one/);
+ assert.throws(()=>registrationRep(candidates,{...details,firstName:'Wrong'}),/exactly one/);
+ assert.throws(()=>registrationRep(candidates,{...details,repId:'n/a'}),/full production/);
+ assert.throws(()=>registrationRep(candidates,{...details,repId:'CYD1-WXF-8470'}),/already assigned/);
+ assert.throws(()=>registrationRep(candidates,{...details,repId:'MXM-1324'}),/already assigned/);
+ assert.throws(()=>registrationRep(candidates,{...details,firstName:'Existing'}),/different Rep ID/);
+ assert.equal(registrationRep(candidates,{firstName:'Existing',lastName:'Person',repId:'WXF-8470'}).alreadyLinked,true);
+ const headers=['repKey','office','repName','repType','team','attendance','rep_id'];
+ candidates[1]={...candidates[1],repType:'Trainer',team:'Blue',attendance:'absent'};
+ const rows=[headers,...candidates.map(agent=>headers.map(h=>agent[h]||''))];
+ const request={rep_key:'rep1',office:candidates[1].office,first_name:'Example',last_name:'Person',requested_rep_id:'WXF-9876'};
+ const approved=approveRegistrationRows(rows,request);
+ assert.equal(rows[2][6],'n/a');assert.deepEqual(approved[2],['rep1',candidates[1].office,'Person, Example','Trainer','Blue','absent','WXF-9876']);
+ assert.deepEqual(approved[1],rows[1]);assert.deepEqual(approved[3],rows[3]);
+ assert.throws(()=>approveRegistrationRows(approved,{...request,requested_rep_id:'ABC-1234'}),/different Rep ID/);
+ assert.throws(()=>approveRegistrationRows(rows,{...request,requested_rep_id:'WXF-8470'}),/already assigned/);
+});
+test('legacy password accounts still verify existing hashes',async()=>{
  const hash=await hashPassword('test password 123');assert(!hash.includes('test password'));assert(await checkPassword('test password 123',hash));assert.equal(await checkPassword('wrong',hash),false);
  assert.notEqual(hash,await hashPassword('test password 123'));
 });

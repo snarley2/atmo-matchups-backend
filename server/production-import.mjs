@@ -45,10 +45,40 @@ export function productionWeekEnd(title,today=easternDate()){
   }
   return candidates.sort().at(-1)||null;
 }
-export function selectProductionTabs(sheets,today){
-  const tabs=sheets.map(sheet=>({...sheet.properties,weekEnd:productionWeekEnd(sheet.properties.title,today)})).filter(tab=>tab.weekEnd).sort((a,b)=>b.weekEnd.localeCompare(a.weekEnd));
-  const weeks=new Set();return tabs.filter(tab=>{if(weeks.has(tab.weekEnd))return false;weeks.add(tab.weekEnd);return true}).slice(0,2);
+// Noctis uses Sunday start dates for draft/active tabs and Saturday end
+// dates for completed ones. Match recent real calendar dates explicitly;
+// compact titles like 1227 must not be misread as a two-digit year.
+function titleMatchesDate(title,date){
+  const month=date.getUTCMonth()+1,day=date.getUTCDate(),year=date.getUTCFullYear();
+  const m=String(month),d=String(day),mm=m.padStart(2,'0'),dd=d.padStart(2,'0'),yy=String(year).slice(-2);
+  const forms=new Set();
+  for(const mPart of new Set([m,mm]))for(const dPart of new Set([d,dd])){
+    for(const suffix of ['',yy,String(year)])forms.add(mPart+dPart+suffix);
+    for(const separator of ['/','.','-','_'])for(const suffix of ['',separator+yy,separator+year])forms.add(mPart+separator+dPart+suffix);
+  }
+  return forms.has(String(title).trim());
 }
+export function noctisWeekEnd(title,today=easternDate()){
+  const date=new Date(today+'T12:00:00Z'),start=date.getTime()-date.getUTCDay()*86400000;
+  for(let offset=0;offset<12;offset++){
+    const sunday=new Date(start-offset*7*86400000),saturday=new Date(sunday.getTime()+6*86400000);
+    if(titleMatchesDate(title,saturday)||titleMatchesDate(title,sunday))return saturday.toISOString().slice(0,10);
+  }
+  return productionWeekEnd(title,today);
+}
+export function selectProductionTabs(sheets,today,office){
+  const noctis=office==="CANYON TUMAN";
+  const tabs=sheets.map(sheet=>({...sheet.properties,weekEnd:noctis?noctisWeekEnd(sheet.properties.title,today):productionWeekEnd(sheet.properties.title,today)})).filter(tab=>tab.weekEnd).sort((a,b)=>{
+    const byWeek=b.weekEnd.localeCompare(a.weekEnd);if(byWeek||!noctis)return byWeek;
+    // Prefer the actual completed Saturday tab over a copied Sunday template.
+    const date=new Date(a.weekEnd+"T12:00:00Z");
+    return Number(titleMatchesDate(b.title,date))-Number(titleMatchesDate(a.title,date));
+  });
+  // Four weeks for Noctis: a current rep can have no worked day in either
+  // of the most recent two tabs. Older dated rows preserve last-worked totals.
+  const weeks=new Set();return tabs.filter(tab=>{if(weeks.has(tab.weekEnd))return false;weeks.add(tab.weekEnd);return true}).slice(0,noctis?4:2);
+}
+
 function sheetsClient(){
   const keyFile=process.env.GOOGLE_SERVICE_ACCOUNT_FILE||process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const raw=process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
@@ -59,12 +89,16 @@ function sheetsClient(){
 }
 export async function fetchProductionSnapshots(client,today=easternDate(),{allowPartial=false}={}){
   const snapshots=[],failures=[];
-  for(const source of PRODUCTION_SOURCES){
+  for(const originalSource of PRODUCTION_SOURCES){
+    // Override only Noctis if its live Google Sheet was replaced. A local
+    // Excel attachment cannot tell us the live Google spreadsheet ID.
+    const override=process.env.NOCTIS_PRODUCTION_SHEET_ID?.trim();
+    const source=originalSource.office==="CANYON TUMAN"&&override?{...originalSource,spreadsheetId:override.match(/\/spreadsheets\/d\/([^/]+)/)?.[1]||override}:originalSource;
     const officeSnapshots=[];
     try{
     const book=await client.spreadsheets.get({spreadsheetId:source.spreadsheetId,fields:"sheets.properties"},{timeout:30000});
-    const tabs=selectProductionTabs(book.data.sheets||[],today);
-    if(!tabs.length)throw new Error(`${source.office}: no dated Saturday production tabs found`);
+    const tabs=selectProductionTabs(book.data.sheets||[],today,source.office);
+    if(!tabs.length)throw new Error(`${source.office}: no dated production tabs found`);
     for(const tab of tabs){
       try{
       const range=`'${tab.title.replace(/'/g,"''")}'!A:AZ`;

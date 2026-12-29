@@ -83,5 +83,24 @@ async function batch({requestBody}) {
   return {data:{replies}};
  });
 }
+// Publish Work and Store snapshots together so readers never see a half-applied team list.
+export async function replaceTabSnapshots(snapshots){
+ const ordered=[...snapshots].sort((a,b)=>a.title.localeCompare(b.title));
+ return transaction(async c=>{
+  for(const snapshot of ordered)await get(c,snapshot.title,true);
+  for(const snapshot of ordered)await put(c,snapshot.title,clone(snapshot.rows));
+ });
+}
+// Edit live roster cells while holding the same row lock as registration
+// approval and production sync. A stale attendance edit cannot erase a Rep ID.
+export async function mutateTabRows(title,mutator){
+ return transaction(async c=>{
+  const rows=await get(c,title,true);
+  const change=mutator(rows||[]);
+  if(!change)return null;
+  await put(c,title,change.rows);
+  return change.result;
+ });
+}
 export function supabaseSheetsClient(){return {spreadsheets:{get:meta,batchUpdate:batch,values:{get:rowsGet,update:rowsUpdate,replace:rowsReplace,append:rowsAppend,clear:rowsClear}}};}
 export async function closeSupabase(){if(pool){await pool.end();pool=undefined;}}

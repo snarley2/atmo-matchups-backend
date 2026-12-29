@@ -87,23 +87,50 @@ function datedRecord(record, row, start, fileName) {
   return {...record,lastDay, electric:lastDay?.electric||0,gas:lastDay?.gas||0,partials:lastDay?.partials||0,
     production:lastDay?.production||0,current:lastDay?.production||0,overall:lastDay?.production||0};
 }
+// Noctis: A is the rep name, B:V are seven three-column E/G/partials
+// groups, W:X contain current totals, and Y:AB contain past-week totals.
+// Find the totals header independently of weekday/date labels (copied tabs
+// may still have the previous week's weekday labels or merged heading cells).
 function parseNoctisLog(rows,fileName) {
-  const head=rows.findIndex(row=>row.some(v=>/^SUN\s+\d+/i.test(String(v||"").trim())) && row.some(v=>/T\s*Ele/i.test(String(v||""))));
+  const headerKey=value=>String(value??"").trim().toLowerCase().replace(/[^a-z0-9]/g,"");
+  const eNames=new Set(["tele","tel","telectric","twelec","twelectric","totalelectric","totalelec"]);
+  const gNames=new Set(["tgas","twgas","totalgas"]);
+  const head=rows.findIndex(row=>row.some(v=>eNames.has(headerKey(v)))&&row.some(v=>gNames.has(headerKey(v))));
   if(head<0)return [];
-  const header=rows[head];const totalE=header.findIndex(x=>/^T\s*Ele$/i.test(String(x||"").trim()));
-  const totalG=header.findIndex(x=>/^T\s*Gas$/i.test(String(x||"").trim()));
-  return rows.slice(head+1).flatMap(row=>{
-    const raw=String(row[0]||"").trim();
+  const header=rows[head].map(headerKey);
+  const totalE=header.findIndex(x=>eNames.has(x)),totalG=header.findIndex(x=>gNames.has(x));
+  const sun=rows[head].findIndex(v=>/^sun(?:day)?\b/i.test(String(v||"").trim()));
+  const start=sun>0&&sun+21<=totalE?sun:totalE-21;
+  if(start<1||totalG<0)return [];
+  const previousE=header.findIndex(v=>["lwtel","lwtele","lwtelec","lwelec","lwelectric"].includes(v));
+  const previousG=header.findIndex(v=>["lwtgas","lwgas"].includes(v));
+  const twoE=header.findIndex(v=>["lw2tel","lw2tele","lw2telec","lw2elec"].includes(v));
+  const twoG=header.findIndex(v=>["lw2tgas","lw2gas"].includes(v));
+  const idColumn=header.findIndex(v=>["repid","agentid"].includes(v));
+  const records=[];
+  for(let i=head+1;i<rows.length;i++){
+    const row=rows[i],raw=String(row[0]||"").trim();
+    // End the member table before the performance summary or store tables.
+    if(/^(?:agents?\s+working|participation|apd|gas\s+attach|total\s+apps)\b/i.test(raw))break;
     const repName=raw.replace(/\s*\((?:PL|L|OWNER|TRAINER)\)\s*$/i,"").trim();
-    const keys=nameKeys(repName);
-    if(!keys.length || !/[a-z]{2,}.*[a-z]{2,}/i.test(repName) || /^(total|electric|team|gas|week)/i.test(repName))return [];
-    const lastDay=dailyResult(row,1,fileName);
-    const e=totalE>=0?weeklyElectric(row[totalE]):null,g=totalG>=0?number(row[totalG]):0;
-    return [{repName,repId:(header.findIndex(value=>/^rep\s*id$|^agent\s*id$/i.test(String(value||"")))>=0?productionId(row[header.findIndex(value=>/^rep\s*id$|^agent\s*id$/i.test(String(value||"")))]):""),repType:productionRole(raw.match(/\(([^)]+)\)\s*$/)?.[1]),keys,aliases:nameAliases(repName),sourceFile:fileName,lastWeek:weeklyElectric(row[header.findIndex(x=>/^LW T El$/i.test(String(x||"")))]),twoWeeksAgo:null,
+    if(!isProductionRepName(repName))continue;
+    const keys=nameKeys(repName);if(!keys.length)continue;
+    const lastDay=dailyResult(row,start,fileName);
+    // Some new tabs have blank or error totals. Compute only from actual
+    // entered E/G numbers when totals are unavailable, never from absences.
+    let dayElectric=0,dayGas=0,hasDay=false;
+    for(let day=0;day<7;day++){
+      const [e,g,p]=row.slice(start+3*day,start+3*day+3);
+      const electric=weeklyElectric(e),gas=weeklyElectric(g),partial=weeklyElectric(p);
+      if(electric===null&&gas===null)continue;
+      hasDay=true;dayElectric+=(electric??0)+(partial??0);dayGas+=gas??0;
+    }
+    records.push({repName,repId:idColumn>=0?productionId(row[idColumn]):"",repType:productionRole(raw.match(/\(([^)]+)\)\s*$/)?.[1]),keys,aliases:nameAliases(repName),sourceFile:fileName,lastWeek:weeklyElectric(row[previousE]),twoWeeksAgo:weeklyElectric(row[twoE]),twoWeeksAgoGas:weeklyElectric(row[twoG]),
       lastDay,electric:lastDay?.electric||0,gas:lastDay?.gas||0,partials:lastDay?.partials||0,
       current:lastDay?.production||0,overall:lastDay?.production||0,production:lastDay?.production||0,
-      weekElectric:e,weekGas:totalG>=0?weeklyElectric(row[totalG]):null,lastWeekGas:weeklyElectric(row[header.findIndex(x=>/^LW T Gas$/i.test(String(x||"")))])}];
-  });
+      weekElectric:weeklyElectric(row[totalE])??(hasDay?dayElectric:null),weekGas:weeklyElectric(row[totalG])??(hasDay?dayGas:null),lastWeekGas:weeklyElectric(row[previousG]),_row:i,_start:start});
+  }
+  return records;
 }
 
 function parseAiLog(rows, fileName) {
@@ -169,17 +196,18 @@ export function parseProductionRows(rows, fileName) {
   const start=ai?3:1;
   const weekEnd=fileWeekEnd(fileName);
   return parsed.filter(record=>isProductionRepName(record.repName.replace(/[↑↓]/g,""))).map(record=>{
-    const row=rows.find(row=>nameKeys(row[0]).some(key=>record.keys.includes(key)));
+    const row=record._row!==undefined?rows[record._row]:rows.find(row=>nameKeys(row[0]).some(key=>record.keys.includes(key)));
+    const dayStart=record._start??start;
     const days=[];
     if(row && weekEnd) for(let day=0;day<7;day++){
-      const [e="",g="",p=""]=row.slice(start+day*3,start+day*3+3).map(value=>String(value??"").trim());
+      const [e="",g="",p=""]=row.slice(dayStart+day*3,dayStart+day*3+3).map(value=>String(value??"").trim());
       const numeric=value=>{const text=String(value??"").trim();return text!=="" && /^-?\d+(?:\.\d+)?$/.test(text.replace(/,/g,""));};
       const worked=numeric(e)||numeric(g), absent=/^x$/i.test(e)||/^x$/i.test(g);
       if(!worked&&!absent)continue;
       const electric=numeric(e)?number(e):0,gas=numeric(g)?number(g):0,partials=numeric(p)?number(p):0;
       days.push({date:new Date(weekEnd.getTime()-(6-day)*86400000).toISOString().slice(0,10),worked,electric,gas,partials,production:worked?(electric+partials)*40+gas*18:0});
     }
-    return {...record,days};
+    const {_row,_start,...clean}=record;return {...clean,days};
   });
 }
 
@@ -187,11 +215,11 @@ export function attachProductionLogs(agents = []) {
   const records = getProductionLogRecords();
   const byName = new Map();
   for (const record of records) for (const key of record.keys) {
-    const existing = byName.get(`${productionOffice(record.sourceFile)}|${key}`);
-    if (!existing || String(record.lastDay?.date||"") > String(existing.lastDay?.date||"")) byName.set(`${productionOffice(record.sourceFile)}|${key}`, record);
+    const existing = byName.get(`${recordOffice(record)}|${key}`);
+    if (!existing || String(record.lastDay?.date||"") > String(existing.lastDay?.date||"")) byName.set(`${recordOffice(record)}|${key}`, record);
   }
   return agents.map((agent) => {
-    const officeRecords=records.filter(record=>productionOffice(record.sourceFile)===canonicalOffice(agent.office));
+    const officeRecords=records.filter(record=>recordOffice(record)===canonicalOffice(agent.office));
     const byId=officeRecords.filter(record=>record.repId&&normalizeRepId(record.repId)===normalizeRepId(agent.rep_id||agent.repKey)).sort((a,b)=>String(b.lastDay?.date||"").localeCompare(String(a.lastDay?.date||"")))[0];
     const names=new Map();for(const row of officeRecords){const key=row.keys.at(-1),old=names.get(key);if(!old||String(row.lastDay?.date||"")>String(old.lastDay?.date||""))names.set(key,row);}
     const record = byId || nameKeys(agent.repName).map((key) => byName.get(`${canonicalOffice(agent.office)}|${key}`)).find(Boolean) || uniqueNameMatch([...names.values()],agent.repName);
@@ -211,6 +239,7 @@ export function attachProductionLogs(agents = []) {
 }
 
 // Each input file belongs to exactly one office; no guessed default to Mehta.
+const recordOffice=record=>record.office?canonicalOffice(record.office):productionOffice(record.sourceFile);
 export function productionOffice(fileName) {
   const name = String(fileName || "").toLowerCase();
   if (name.includes("skye")) return "COLLIN WILLHELM";
@@ -233,7 +262,7 @@ export function isProductionRepName(value) {
 export function productionRepDirectory() {
   const byKey = new Map();
   for (const record of getProductionLogRecords()) {
-    const office = productionOffice(record.sourceFile);
+    const office = recordOffice(record);
     if (!office) continue;
     const rawName = String(record.repName || "").replace(/\s*\((PL|L|OWNER|TRAINER)\)\s*$/i, "").trim();
     const repName = rawName.includes(",") ? rawName.split(",").slice(1).join(",").trim()+" "+rawName.split(",")[0].trim() : rawName;
@@ -261,9 +290,9 @@ export function attachTrainingProduction(agents = [], today = new Intl.DateTimeF
   const date = new Date(`${today}T12:00:00Z`);
   const previousEnd = new Date(date.getTime() - (date.getUTCDay() + 1) * 86400000).toISOString().slice(0,10);
   const currentEnd = new Date(new Date(`${previousEnd}T12:00:00Z`).getTime() + 7 * 86400000).toISOString().slice(0,10);
-  const dated = records.map(record => ({...record, weekEnd:fileWeekEnd(record.sourceFile)?.toISOString().slice(0,10)})).filter(record => record.weekEnd);
+  const dated = records.map(record => ({...record, weekEnd:record.weekEnd||fileWeekEnd(record.sourceFile)?.toISOString().slice(0,10)})).filter(record => record.weekEnd);
   return agents.map(agent => {
-    const officeRecords = dated.filter(record => productionOffice(record.sourceFile) === canonicalOffice(agent.office));
+    const officeRecords = dated.filter(record => recordOffice(record) === canonicalOffice(agent.office));
     const keys = nameKeys(agent.repName);
     const direct=officeRecords.filter(record=>record.repId&&normalizeRepId(record.repId)===normalizeRepId(agent.rep_id||agent.repKey));
     const candidates=[...new Map(officeRecords.map(record=>[record.repId||record.keys.at(-1),record])).values()];

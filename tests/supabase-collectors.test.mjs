@@ -89,3 +89,12 @@ test('scheduled collection has no Sheets bridge or Google client',async()=>{
   }
   assert(!(await readFile(new URL('../run.mjs',import.meta.url),'utf8')).includes('scripts/sync-workmyt-to-supabase.mjs'));
 });
+
+test('attendance edits preserve the approved Rep ID and other live roster fields',async()=>{
+ const {updateAgent}=await import('../server/sheets.mjs');
+ tables.set('Agents',[['repKey','repName','office','team','repType','attendance','rep_id'],['approved','Example Rep','CANYON TUMAN','Blue','Trainer','in','WXF-8470']]);
+ const next=await updateAgent('approved',{office:'CANYON TUMAN',attendance:'absent'});
+ assert.equal(next.rep_id,'WXF-8470');assert.equal(next.team,'Blue');assert.equal(next.repType,'Trainer');
+ assert.equal(tables.get('Agents')[1][5],'absent');
+ await closeSupabase();
+});

@@ -2,7 +2,7 @@ import {decorateRoadtrips} from "./roadtrips.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { supabaseSheetsClient } from "./supabase-sheets-client.mjs";
+import { supabaseSheetsClient, replaceTabSnapshots, mutateTabRows } from "./supabase-sheets-client.mjs";
 import { DEFAULT_OFFICE, canonicalOffice, officeLabel } from "../offices.mjs";
 
 const spreadsheetId = process.env.GOOGLE_SHEET_ID;
@@ -169,15 +169,17 @@ export async function appendAgent(agent) {
 }
 
 export async function updateAgent(repKey, changes) {
- const located=await agentRowForKey(repKey,changes.office);if(!located)return null;
- const {rowNumber,tab}=located;const h=[...tab.headers];
- for(const field of ['rep_id','roadtripId'])if(!h.includes(field))h.push(field);
- const old=tab.rows[rowNumber-2],next=Object.fromEntries(h.map((name,i)=>[name,old[i]??'']));
- for(const field of ['repType','team','teamLead','trainer','attendance','experienceLevel','rep_id','roadtripId'])if(Object.hasOwn(changes,field))next[field]=changes[field]??'';
- const client=await sheetsClient();
- if(h.length!==tab.headers.length)await client.spreadsheets.values.update({spreadsheetId,range:`'${agentsTab}'!A1`,valueInputOption:'RAW',requestBody:{values:[h]}});
- await client.spreadsheets.values.update({spreadsheetId,range:`'${agentsTab}'!A${rowNumber}`,valueInputOption:'RAW',requestBody:{values:[h.map(field=>next[field]??'')]}});
- return next;
+ return mutateTabRows(agentsTab,rows=>{
+  const h=rows[0];if(!h||!h.includes('repKey'))throw new Error('Agents sheet has no repKey header; refusing write');
+  const keyCol=h.indexOf('repKey'),officeCol=h.indexOf('office');
+  const matches=rows.slice(1).filter(row=>String(row[keyCol]||'')===String(repKey)&&(!changes.office||canonicalOffice(row[officeCol])===canonicalOffice(changes.office)));
+  if(matches.length>1)throw Object.assign(new Error('Duplicate agent key: correct this rep in Agents before editing.'),{status:409});
+  if(!matches.length)return null;
+  const row=matches[0];
+  for(const field of ['rep_id','roadtripId'])if(!h.includes(field))h.push(field);
+  for(const field of ['repType','team','teamLead','trainer','attendance','experienceLevel','rep_id','roadtripId'])if(Object.hasOwn(changes,field))row[h.indexOf(field)]=changes[field]??'';
+  return {rows,result:Object.fromEntries(h.map((field,i)=>[field,row[i]??'']))};
+ });
 }
 
 export async function deleteAgent(repKey,office) {
@@ -447,9 +449,17 @@ export async function saveWorkMatchups({ date, groups }) {
   const client = await sheetsClient();
   await ensureTab(client, workMatchupsTab, WORK_MATCHUP_HEADERS);
   const updatedAt = new Date().toISOString();
-  await clearEntireTab(client, workMatchupsTab);
-  await client.spreadsheets.values.update({ spreadsheetId, range: `'${workMatchupsTab}'!A1`, valueInputOption: "RAW", requestBody: { values: [WORK_MATCHUP_HEADERS, ...workMatchupRows({ date, groups, updatedAt })] } });
+  await client.spreadsheets.values.replace({ spreadsheetId, range: `'${workMatchupsTab}'!A1`, valueInputOption: "RAW", requestBody: { values: [WORK_MATCHUP_HEADERS, ...workMatchupRows({ date, groups, updatedAt })] } });
   return { date, groups, updatedAt };
+}
+
+export async function saveWorkAndStoreMatchups({date,workGroups,storeGroups}){
+  const updatedAt=new Date().toISOString();
+  await replaceTabSnapshots([
+    {title:workMatchupsTab,rows:[WORK_MATCHUP_HEADERS,...workMatchupRows({date,groups:workGroups,updatedAt})]},
+    {title:storeMatchupsTab,rows:[STORE_MATCHUP_HEADERS,...storeMatchupRows({date,groups:storeGroups,updatedAt})]},
+  ]);
+  return {date,workGroups,storeGroups,updatedAt};
 }
 
 export async function getWorkMatchups() {

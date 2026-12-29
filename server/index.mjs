@@ -10,7 +10,7 @@ import { Server as SocketIOServer } from "socket.io";
 import cors from "cors";
 import crypto from "node:crypto";
 import cron from "node-cron";
-import { getAgents, appendAgent, updateAgent, deleteAgent, appendMissingAgents, getGaps, getPerformanceTabs, saveMatchups, getDraftMatchups, saveDraftMatchups, getFinalMatchups, saveStoreMatchups, getStoreMatchups, saveWorkMatchups, getWorkMatchups, getFieldNotes, addFieldNote, getManualNumbers, upsertManualNumbers, getSuggestions, addSuggestion, getNumbersTracking } from "./sheets.mjs";
+import { getAgents, appendAgent, updateAgent, deleteAgent, appendMissingAgents, getGaps, getPerformanceTabs, saveMatchups, getDraftMatchups, saveDraftMatchups, getFinalMatchups, saveStoreMatchups, getStoreMatchups, saveWorkMatchups, saveWorkAndStoreMatchups, getWorkMatchups, getFieldNotes, addFieldNote, getManualNumbers, upsertManualNumbers, getSuggestions, addSuggestion, getNumbersTracking } from "./sheets.mjs";
 import { combineAgentsAndGaps, generateGroups, generateStoreGroups, generateWorkGroups, STORE_CATALOG } from "./logic.mjs";
 import { attachProductionLogs, attachTrainingProduction, expandAgentsFromProduction, productionRepDirectory } from "./production-csv.mjs";
 import { registerCoachingRoutes } from "./coaching-routes.mjs";
@@ -18,6 +18,7 @@ import {registerStorePreferenceRoutes} from "./store-preference-routes.mjs";
 import {registerAccountRoutes,registerAccountAdminRoutes,resolveSessionUser} from "./rep-accounts.mjs";
 import {buildLeaderboard} from "./leaderboard.mjs";
 import {planStorePrompt} from "./store-prompt.mjs";
+import {planTeamListPrompt,isTeamListPrompt} from "./team-list-prompt.mjs";
 import {getProductionLogRecords} from "./production-csv.mjs";
 import {registerRepLogin,resolveRepLogin} from "./rep-login.mjs";
 import { trainingWatch, attachFocusChecklist } from "./training.mjs";
@@ -615,7 +616,7 @@ app.post("/api/work-matchups", requireAdmin, async (req, res, next) => {
   try {
     const date = String(req.body.date || easternDateParts().date);
     const groups = Array.isArray(req.body.groups) ? req.body.groups : [];
-    const saved = await saveWorkMatchups({ date, groups });
+    const saved = await withStoreWrite(()=>saveWorkMatchups({ date, groups }));
     io.emit("work:state", { groups, actor: sanitizeLiveName(req.body.actor || req.admin?.repName || "Server"), action: String(req.body.action || "saved the work matchup board").slice(0, 180), at: new Date().toISOString() });
     res.json(saved);
   } catch (error) { next(error); }
@@ -623,7 +624,7 @@ app.post("/api/work-matchups", requireAdmin, async (req, res, next) => {
 
 registerStorePreferenceRoutes(app,{resolveSessionUser,requireAdmin,resolveRepLogin,getAgents,expandAgentsFromProduction,getWorkMatchups,catalog:STORE_CATALOG,io,today:()=>easternDateParts().date});
 
-registerAccountAdminRoutes(app,{requireAdmin});
+registerAccountAdminRoutes(app,{requireAdmin,onAgentsUpdated:()=>io.emit("agents:updated")});
 app.get('/api/leaderboard',async(req,res,next)=>{try{
  await refreshProductionCache();
  res.json(buildLeaderboard(await getAgents(),getProductionLogRecords(),getProductionCacheStatus(),easternDate()));
@@ -634,11 +635,24 @@ function withStoreWrite(task){
 }
 app.post('/api/store-matchups/prompt',requireAdmin,async(req,res,next)=>{try{await withStoreWrite(async()=>{
  const [work,plan,agents,preferences]=await Promise.all([getWorkMatchups(),getStoreMatchups(),getAgents(),listPreferences()]);
- const proposed=planStorePrompt({prompt:req.body.prompt,office:req.body.office,teams:liveWorkGroups(work.groups||[],attachProductionLogs(agents)),groups:plan.groups||[],catalog:STORE_CATALOG,preferences});
- if(!req.body.apply)return res.json({revision:proposed.revision,changes:proposed.changes});
+ const roster=attachProductionLogs(agents);
+ const teamMode=req.body.mode==='teams'||(!req.body.mode&&isTeamListPrompt(req.body.prompt));
+ const proposed=teamMode
+  ?planTeamListPrompt({prompt:req.body.prompt,office:req.body.office,roster,workGroups:work.groups||[],groups:plan.groups||[],catalog:STORE_CATALOG,replaceExisting:req.body.replaceExisting===true})
+  :planStorePrompt({prompt:req.body.prompt,office:req.body.office,teams:liveWorkGroups(work.groups||[],roster),groups:plan.groups||[],catalog:STORE_CATALOG,preferences});
+ const {groups:storeGroups,workGroups,...preview}=proposed;
+ if(!req.body.apply)return res.json(preview);
  if(req.body.revision!==proposed.revision)return res.status(409).json({error:'The board, production, or preferences changed. Preview again before applying.'});
- if(proposed.changes.length){await saveStoreMatchups({date:easternDate(),groups:proposed.groups});io.emit('stores:state',{stores:proposed.groups,actor:req.admin.repName,action:'applied store prompt',at:new Date().toISOString()});}
- res.json({changes:proposed.changes,applied:true});
+ const at=new Date().toISOString(),actor=req.admin.repName;
+ if(teamMode){
+  await saveWorkAndStoreMatchups({date:easternDate(),workGroups,storeGroups});
+  io.emit('work:state',{groups:liveWorkGroups(workGroups,roster),actor,action:'applied pasted team list',at});
+  io.emit('stores:state',{stores:storeGroups,actor,action:'applied pasted team list',at});
+ }else if(proposed.changes.length){
+  await saveStoreMatchups({date:easternDate(),groups:storeGroups});
+  io.emit('stores:state',{stores:storeGroups,actor,action:'applied store prompt',at});
+ }
+ res.json({...preview,applied:true});
 });}catch(e){next(e)}});
 app.get("/api/store-matchups/catalog", (_req, res) => {
   res.json({ stores: STORE_CATALOG });

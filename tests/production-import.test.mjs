@@ -48,12 +48,12 @@ test("all office layouts retain zeros, absence, partials and weekly totals",()=>
 test("Sheets snapshots cover four offices and reject empty source before publication",async()=>{
   const client={spreadsheets:{get:async()=>({data:{sheets:["1017","1010","103","Notes"].map((title,sheetId)=>({properties:{title,sheetId}}))}}),values:{get:async({spreadsheetId})=>({data:{values:grid(PRODUCTION_SOURCES.find(s=>s.spreadsheetId===spreadsheetId).office)}})}}};
   const snapshots=await fetchProductionSnapshots(client,"2026-10-12");
-  assert.equal(snapshots.length,8);assert.equal(new Set(snapshots.map(s=>s.office)).size,4);
+  assert.equal(snapshots.length,9);assert.equal(new Set(snapshots.map(s=>s.office)).size,4);
   setProductionLogRecords(snapshots.flatMap(s=>s.records));
   assert.equal(productionRepDirectory().length,4,"same name is isolated by office");
   const agent={repName:"Example Person",office:"MADHAV MEHTA"};
   assert.equal(attachTrainingProduction([agent],"2026-10-12")[0].trainingProduction.electric,3);
-  assert.equal(getProductionLogRecords().length,8);
+  assert.equal(getProductionLogRecords().length,9);
   client.spreadsheets.values.get=async()=>({data:{values:[]}});
   await assert.rejects(fetchProductionSnapshots(client,"2026-10-12"),/no valid reps/);
 });
