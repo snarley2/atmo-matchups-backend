@@ -64,3 +64,8 @@ test("real production IDs accept initials or unique numeric suffix and reject du
 test('login role comes from Agents and never resets trainer or office',async()=>{
  roster[0].repType='New Rep';assert.equal((await resolveRepLogin('R-1111','MADHAV MEHTA')).isAdmin,false);roster[0].repType='Trainer';assert.equal(roster[0].trainer,'Jane Coach');
 });
+
+test("missing ID placeholders never authenticate",async()=>{
+ roster.push({repKey:"no-id",repName:"No ID Rep",rep_id:"n/a",office:"MADHAV MEHTA",repType:"New Rep"});
+ for(const id of ["n/a","N/A","NA","N-A"])await assert.rejects(resolveRepLogin(id,"MADHAV MEHTA"),error=>error.status===400);
+});

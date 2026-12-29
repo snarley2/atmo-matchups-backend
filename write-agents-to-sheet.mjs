@@ -23,6 +23,7 @@ const AGENT_HEADERS = [
   "teamLead",
   "attendance",
   "experienceLevel",
+  "rep_id",
 ];
 
 function normalize(value) {
@@ -224,6 +225,7 @@ const rowsToAppend = newAgents.map((agent) =>
     if (normalized === "team") return agent.team;
     if (["teamlead", "trainer", "leader"].includes(normalized)) return agent.teamLead;
     if (normalized === "attendance") return agent.attendance;
+    if (normalized === "repid") return "n/a";
     if (normalized === "experiencelevel" || normalized === "leadershipreadiness") {
       return agent.experienceLevel;
     }

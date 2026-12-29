@@ -1,5 +1,5 @@
 export const normalizeRepId=value=>String(value??"").trim().toUpperCase().replace(/\s+/g,"");
-export const validRepId=value=>/^[A-Z0-9][A-Z0-9-]{1,39}$/.test(normalizeRepId(value));
+export const validRepId=value=>/^[A-Z0-9][A-Z0-9-]{1,39}$/.test(normalizeRepId(value))&&!/^(?:NA|N-A|NONE|NULL|UNKNOWN|TBD|UNAVAILABLE|NOTAVAILABLE)$/i.test(normalizeRepId(value));
 export function nameParts(value){
  return [...new Set(String(value||"").replace(/\([^)]*\)/g,"").normalize("NFKD").replace(/[\u0300-\u036f]/g,"").toLowerCase().match(/[a-z]+/g)||[])];
 }

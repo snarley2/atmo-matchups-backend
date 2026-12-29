@@ -164,8 +164,8 @@ function parseStandardLog(rows, fileName) {
 export function getProductionLogRecords() { return productionRecords; }
 
 export function parseProductionRows(rows, fileName) {
-  const parsed = productionOffice(fileName)==="CANYON TUMAN" ? parseNoctisLog(rows,fileName) : rows.some(row=>String(row[0]||"").trim().toLowerCase()==="rep name") ? parseAiLog(rows,fileName) : parseStandardLog(rows,fileName);
-  const ai=rows.some(row=>String(row[0]||"").trim().toLowerCase()==="rep name");
+  const parsed = productionOffice(fileName)==="CANYON TUMAN" ? parseNoctisLog(rows,fileName) : rows.some(row=>row.some(value=>String(value||"").trim().toLowerCase()==="tw elec")) ? parseAiLog(rows,fileName) : parseStandardLog(rows,fileName);
+  const ai=rows.some(row=>row.some(value=>String(value||"").trim().toLowerCase()==="tw elec"));
   const start=ai?3:1;
   const weekEnd=fileWeekEnd(fileName);
   return parsed.filter(record=>isProductionRepName(record.repName.replace(/[↑↓]/g,""))).map(record=>{

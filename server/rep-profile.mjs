@@ -6,13 +6,13 @@ export function profileAssignments(rep,work,stores,coaching,final){
  const teamIds=new Set(workTeams.map(team=>String(team.id)));
  return {workTeams,workDate:work.date||'',stores:(stores.groups||[]).filter(store=>(store.teamIds||[]).some(id=>teamIds.has(String(id)))||includes(store)),storeDate:stores.date||'',coachingGroups:(coaching.groups||[]).filter(includes),coachingDate:coaching.date||'',finalGroups:(final.groups||[]).filter(includes),finalDate:final.date||''};
 }
-export function registerRepProfileRoutes(app,{loadReps,resolveRepLogin,requestedOffice,refreshProductionCache,getFieldNotes,getManualNumbers,repChecklist,listPreferences,getWorkMatchups,getStoreMatchups,getDraftMatchups,getFinalMatchups,getResponsibilityHistory=async()=>[],catalog}){
+export function registerRepProfileRoutes(app,{loadReps,resolveRepLogin,resolveSessionUser=session=>resolveRepLogin(session.repId,session.office),requestedOffice,refreshProductionCache,getFieldNotes,getManualNumbers,repChecklist,listPreferences,getWorkMatchups,getStoreMatchups,getDraftMatchups,getFinalMatchups,getResponsibilityHistory=async()=>[],catalog}){
  app.get('/api/rep-profile/:repKey',async(req,res,next)=>{
   try{
    const office=requestedOffice(req);await refreshProductionCache();
    const rep=(await loadReps(office)).find(rep=>String(rep.repKey)===req.params.repKey&&canonicalOffice(rep.office)===office);
    if(!rep)return res.status(404).json({error:'Rep not found in this office.'});
-   const user=await resolveRepLogin(req.user.repId,req.user.office);
+   const user=await resolveSessionUser(req.user);
    const privateAccess=user.isAdmin||(String(user.repKey)===String(rep.repKey)&&user.office===office);
    const sources={responsibilities:()=>getResponsibilityHistory(rep.repKey,office),work:()=>getWorkMatchups(),stores:()=>getStoreMatchups(),draft:()=>getDraftMatchups(office),final:()=>getFinalMatchups(office),preferences:()=>listPreferences()};
    if(privateAccess)Object.assign(sources,{notes:()=>getFieldNotes(),manual:()=>getManualNumbers(),checklist:()=>repChecklist(office,rep.repKey)});

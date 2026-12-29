@@ -15,13 +15,17 @@ import { combineAgentsAndGaps, generateGroups, generateStoreGroups, generateWork
 import { attachProductionLogs, attachTrainingProduction, expandAgentsFromProduction, productionRepDirectory } from "./production-csv.mjs";
 import { registerCoachingRoutes } from "./coaching-routes.mjs";
 import {registerStorePreferenceRoutes} from "./store-preference-routes.mjs";
+import {registerAccountRoutes,registerAccountAdminRoutes,resolveSessionUser} from "./rep-accounts.mjs";
+import {buildLeaderboard} from "./leaderboard.mjs";
+import {planStorePrompt} from "./store-prompt.mjs";
+import {getProductionLogRecords} from "./production-csv.mjs";
 import {registerRepLogin,resolveRepLogin} from "./rep-login.mjs";
 import { trainingWatch, attachFocusChecklist } from "./training.mjs";
 import {registerRepProfileRoutes} from "./rep-profile.mjs";
 import {repChecklist} from "./coaching-store.mjs";
 import {listPreferences} from "./store-preferences.mjs";
 import { trainingCoaching } from "./coaching-store.mjs";
-import { importProductionSheets, refreshProductionCache } from "./production-import.mjs";
+import { importProductionSheets, refreshProductionCache, synchronizeRepIdentities, getProductionCacheStatus, easternDate } from "./production-import.mjs";
 import { runDailyAutomation, isDailyAutomationRunning } from "../run.mjs";
 import { DEFAULT_OFFICE, OFFICES, canonicalOffice } from "../offices.mjs";
 
@@ -139,7 +143,7 @@ function verifyAdminToken(token) {const session=verifySessionToken(token);return
 function issueSessionToken(user){
   if(!adminSessionSecret)throw new Error("Set ADMIN_SESSION_SECRET on the backend to enable saved Rep ID logins.");
   const requestedDays=Number(process.env.REP_SESSION_DAYS||90);const days=Number.isFinite(requestedDays)&&requestedDays>0?requestedDays:90;
-  const data={kind:"rep",repKey:user.repKey,repId:user.repId,repName:user.repName,role:user.repType,office:user.office,generalAdmin:user.generalAdmin,exp:Date.now()+days*86400000};
+  const data={kind:"rep",accountId:user.accountId,repKey:user.repKey,repId:user.repId,repName:user.repName,role:user.repType,office:user.office,generalAdmin:user.generalAdmin,exp:Date.now()+days*86400000};
   const payload=Buffer.from(JSON.stringify(data)).toString("base64url");return payload+"."+crypto.createHmac("sha256",adminSessionSecret).update(payload).digest("base64url");
 }
 
@@ -152,18 +156,20 @@ async function requireAdmin(req,res,next){
   if(!session||(session.kind!=="rep"&&!isAdminRole(session.role)))return res.status(401).json({error:"Trainer or admin login required"});
   try{
     if(session.kind==="rep"){
-      const current=await resolveRepLogin(session.repId,session.office);
+      const current=await resolveSessionUser(session);
       if(!current.isAdmin)return res.status(403).json({error:"Admin access is limited to trainers and above"});
       req.admin={...session,repKey:current.repKey,repName:current.repName,role:current.repType};
     }else req.admin=session;
     next();
   }catch(error){next(error)}
 }
-registerRepLogin(app,{bearerToken,verifySessionToken,issueSessionToken});
-app.use("/api",(req,res,next)=>{
+registerRepLogin(app,{bearerToken,verifySessionToken,issueSessionToken,resolveSessionUser});
+registerAccountRoutes(app,{issueSessionToken});
+app.use("/api",async(req,res,next)=>{
   if(/^\/(auth(?:\/|$)|health(?:\/|$)|offices$|automation\/run$)/.test(req.path))return next();
   const session=verifySessionToken(bearerToken(req));
   if(!session)return res.status(401).json({error:"Sign in with your production Rep ID."});
+  if(session.accountId){try{await resolveSessionUser(session)}catch(error){return next(error)}}
   req.user=session;
   if(req.body&&typeof req.body==="object"){
     if(Object.hasOwn(req.body,"actor"))req.body.actor=session.repName;
@@ -185,7 +191,7 @@ io.on("connection", (socket) => {
     const session=verifySessionToken(socket.handshake.auth?.token);
     if(!session)return next(new Error("Session expired"));
     if(session.kind==="rep"&&Date.now()-lastRoleCheck>60000){
-      try{const current=await resolveRepLogin(session.repId,session.office);socket.data.admin=current.isAdmin?{...session,role:current.repType}:null;socket.data.actor=current.repName;lastRoleCheck=Date.now();}
+      try{const current=await resolveSessionUser(session);socket.data.admin=current.isAdmin?{...session,role:current.repType}:null;socket.data.actor=current.repName;lastRoleCheck=Date.now();}
       catch(error){socket.data.admin=null;return next(error)}
     }
     next();
@@ -369,7 +375,7 @@ async function buildBootstrap(office = DEFAULT_OFFICE) {
   };
 }
 
-registerRepProfileRoutes(app,{loadReps:async office=>attachTrainingProduction((await buildBootstrap(office)).agents),resolveRepLogin,requestedOffice,refreshProductionCache,getFieldNotes,getManualNumbers,repChecklist,listPreferences,getWorkMatchups,getStoreMatchups,getDraftMatchups,getFinalMatchups,getResponsibilityHistory,catalog:STORE_CATALOG});
+registerRepProfileRoutes(app,{resolveSessionUser,loadReps:async office=>attachTrainingProduction((await buildBootstrap(office)).agents),resolveRepLogin,requestedOffice,refreshProductionCache,getFieldNotes,getManualNumbers,repChecklist,listPreferences,getWorkMatchups,getStoreMatchups,getDraftMatchups,getFinalMatchups,getResponsibilityHistory,catalog:STORE_CATALOG});
 
 app.get("/api/bootstrap", async (req, res, next) => {
   const office = requestedOffice(req);
@@ -436,12 +442,10 @@ app.get("/api/production-reps", async (_req, res) => {
 });
 app.post("/api/production-reps/import", requireAdmin, async (_req, res, next) => {
   try {
-    const current = await getAgents();
-    // Production imports are append-only and can run even if the roster is small.
-    // Existing roles and attendance are never imported from production logs.
-    const additions=productionRepDirectory().filter(rep=>!current.some(agent=>agent.office===rep.office&&(nameScore(agent.repName,rep.repName)>=2||normalizeRepId(agent.rep_id||agent.repKey)===normalizeRepId(rep.repId)))).map(rep=>({repKey:crypto.randomUUID(),rep_id:rep.repId||'',repName:rep.repName,office:rep.office,repType:rep.repType||'New Rep',team:'',teamLead:'',trainer:'',attendance:'in',experienceLevel:''}));
-    const added = await appendMissingAgents(additions);
-    res.json({ added, total: current.length + added });
+    const previous=(await getAgents()).length;
+    await synchronizeRepIdentities();
+    const current=await getAgents();io.emit('agents:updated');
+    res.json({added:Math.max(0,current.length-previous),total:current.length,offices:OFFICES.map(o=>({office:o.name,count:current.filter(a=>a.office===o.name).length}))});
   } catch (error) { next(error); }
 });
 app.post("/api/production/refresh",requireAdmin,async(req,res,next)=>{try{const result=await importProductionSheets();io.emit("production:updated",result);res.json(result)}catch(error){next(error)}});
@@ -466,7 +470,7 @@ app.post("/api/agents", requireAdmin, async (req, res, next) => {
       team: String(req.body.team || "").trim(),
       teamLead: String(req.body.teamLead || "").trim(),
       trainer: String(req.body.trainer || "").trim(),
-      rep_id:normalizeRepId(req.body.rep_id),
+      rep_id:validRepId(req.body.rep_id)?normalizeRepId(req.body.rep_id):"n/a",
       roadtripId:String(req.body.roadtripId||""),
       attendance: String(req.body.attendance || "in").trim().toLowerCase(),
       experienceLevel:
@@ -483,7 +487,8 @@ app.post("/api/agents", requireAdmin, async (req, res, next) => {
 app.put("/api/agents/:repKey", requireAdmin, async (req, res, next) => {
   try {
     const repKey = String(req.params.repKey);
-    if(req.body.rep_id){
+    if(Object.hasOwn(req.body,'rep_id')&&(!req.body.rep_id||/^(?:n\/?a)$/i.test(req.body.rep_id)))req.body.rep_id='n/a';
+    else if(req.body.rep_id){
       const id=normalizeRepId(req.body.rep_id);if(!validRepId(id))return res.status(400).json({error:'Invalid Rep ID.'});
       const roster=await getAgents(),me=roster.find(rep=>rep.repKey===repKey&&(!req.body.office||rep.office===requestedOffice(req)));
       if(roster.some(rep=>rep.repKey!==repKey&&rep.office===me?.office&&normalizeRepId(rep.rep_id||rep.repKey)===id))return res.status(409).json({error:'Rep ID is already assigned in this office.'});req.body.rep_id=id;
@@ -616,8 +621,25 @@ app.post("/api/work-matchups", requireAdmin, async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
-registerStorePreferenceRoutes(app,{requireAdmin,resolveRepLogin,getAgents,expandAgentsFromProduction,getWorkMatchups,catalog:STORE_CATALOG,io,today:()=>easternDateParts().date});
+registerStorePreferenceRoutes(app,{resolveSessionUser,requireAdmin,resolveRepLogin,getAgents,expandAgentsFromProduction,getWorkMatchups,catalog:STORE_CATALOG,io,today:()=>easternDateParts().date});
 
+registerAccountAdminRoutes(app,{requireAdmin});
+app.get('/api/leaderboard',async(req,res,next)=>{try{
+ await refreshProductionCache();
+ res.json(buildLeaderboard(await getAgents(),getProductionLogRecords(),getProductionCacheStatus(),easternDate()));
+}catch(e){next(e)}});
+let storeWriteQueue=Promise.resolve();
+function withStoreWrite(task){
+ const result=storeWriteQueue.catch(()=>{}).then(task);storeWriteQueue=result.catch(()=>{});return result;
+}
+app.post('/api/store-matchups/prompt',requireAdmin,async(req,res,next)=>{try{await withStoreWrite(async()=>{
+ const [work,plan,agents,preferences]=await Promise.all([getWorkMatchups(),getStoreMatchups(),getAgents(),listPreferences()]);
+ const proposed=planStorePrompt({prompt:req.body.prompt,office:req.body.office,teams:liveWorkGroups(work.groups||[],attachProductionLogs(agents)),groups:plan.groups||[],catalog:STORE_CATALOG,preferences});
+ if(!req.body.apply)return res.json({revision:proposed.revision,changes:proposed.changes});
+ if(req.body.revision!==proposed.revision)return res.status(409).json({error:'The board, production, or preferences changed. Preview again before applying.'});
+ if(proposed.changes.length){await saveStoreMatchups({date:easternDate(),groups:proposed.groups});io.emit('stores:state',{stores:proposed.groups,actor:req.admin.repName,action:'applied store prompt',at:new Date().toISOString()});}
+ res.json({changes:proposed.changes,applied:true});
+});}catch(e){next(e)}});
 app.get("/api/store-matchups/catalog", (_req, res) => {
   res.json({ stores: STORE_CATALOG });
 });
@@ -630,7 +652,7 @@ app.post("/api/store-matchups", requireAdmin, async (req, res, next) => {
   try {
     const date = String(req.body.date || easternDateParts().date);
     const groups = Array.isArray(req.body.groups) ? req.body.groups : [];
-    const saved = await saveStoreMatchups({ date, groups });
+    const saved = await withStoreWrite(()=>saveStoreMatchups({ date, groups }));
     io.emit("stores:state", {
       stores: groups,
       actor: sanitizeLiveName(req.body.actor || req.admin?.repName || "Server"),
@@ -705,7 +727,7 @@ app.get("/api/manual-numbers", async (req, res, next) => {
     const office = requestedOffice(req);
     const [entries, agents] = await Promise.all([getManualNumbers(), getAgents()]);
     const keys = new Set(agentsForOffice(agents, office).map((agent) => agent.repKey));
-    const user=await resolveRepLogin(req.user.repId,req.user.office);
+    const user=await resolveSessionUser(req.user);
     res.json(entries.filter(entry=>keys.has(entry.repKey)&&(user.isAdmin||(office===user.office&&entry.repKey===user.repKey))));
   } catch (error) {
     next(error);
@@ -720,7 +742,7 @@ app.post("/api/manual-numbers", async (req, res, next) => {
     const office = requestedOffice(req);
     const agents = agentsForOffice(await getAgents(), office);
     const requestedKey = String(req.body.repKey || "").trim();
-    const user=await resolveRepLogin(req.user.repId,req.user.office);
+    const user=await resolveSessionUser(req.user);
     if(!user.isAdmin&&(office!==user.office||requestedKey!==user.repKey))return res.status(403).json({error:"You can only record your own daily numbers."});
 
     const matched =
@@ -877,6 +899,13 @@ httpServer.listen(port, "0.0.0.0", () => {
   console.log(`[server] ATMO API running at http://localhost:${port}`);
   console.log(`[server] Allowed origins: ${allowedOrigins.join(", ")}`);
   console.log("[production-import] Scheduled at 8:30 AM and 9:00 AM America/New_York");
-  refreshProductionCache().catch(error=>console.error("[production-import] Initial Supabase load failed:",error.message));
+  synchronizeRepIdentities().then(async()=>{
+    io.emit("agents:updated");
+    const imported=new Set(getProductionCacheStatus().map(row=>row.office));
+    if(OFFICES.some(o=>!imported.has(o.name))){
+      console.log("[production-import] Missing office snapshots; attempting initial all-office import.");
+      const result=await importProductionSheets();if(result.success)io.emit("production:updated",result);
+    }
+  }).catch(error=>console.error("[production-import] Initial roster sync failed:",error.message));
   console.log(`[scheduler] Daily run: ${dailyRunCron} (${dailyRunTimezone})`);
 });

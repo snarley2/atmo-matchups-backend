@@ -3,16 +3,18 @@ import path from "node:path";
 import crypto from "node:crypto";
 import {google} from "googleapis";
 import pg from "pg";
+import {validRepId} from "./rep-identity.mjs";
 import {syncProductionIdentities} from "./identity-migration.mjs";
 import {PRODUCTION_SOURCES} from "../production-sources.mjs";
 import {parseProductionRows,setProductionLogRecords,getProductionLogRecords,productionOffice} from "./production-csv.mjs";
 
-let pool, schemaReady, refreshPromise, importedAt=0, inFlight;
+let pool, schemaReady, refreshPromise, importedAt=0, inFlight, cacheStatus=[];
+export const getProductionCacheStatus=()=>cacheStatus;
 const LOCK="atmo-production-import";
 export const easternDate=()=>new Intl.DateTimeFormat("en-CA",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
 function database(){
   if(!process.env.SUPABASE_DB_URL)throw new Error("Missing SUPABASE_DB_URL");
-  return pool ||= new pg.Pool({connectionString:process.env.SUPABASE_DB_URL,ssl:process.env.SUPABASE_DB_SSL==="false"?false:{rejectUnauthorized:process.env.SUPABASE_DB_SSL_VERIFY==="true"}});
+  return pool ||= new pg.Pool({connectionString:process.env.SUPABASE_DB_URL,max:3,ssl:process.env.SUPABASE_DB_SSL==="false"?false:{rejectUnauthorized:process.env.SUPABASE_DB_SSL_VERIFY==="true"}});
 }
 async function ensureSchema(){
   if(!schemaReady)schemaReady=fs.readFile(new URL("../supabase/production.sql",import.meta.url),"utf8").then(sql=>database().query(sql)).catch(error=>{schemaReady=null;throw error});
@@ -55,13 +57,16 @@ function sheetsClient(){
   const auth=new google.auth.GoogleAuth({...keyFile?{keyFile:path.resolve(keyFile)}:{credentials},scopes:["https://www.googleapis.com/auth/spreadsheets.readonly"]});
   return google.sheets({version:"v4",auth});
 }
-export async function fetchProductionSnapshots(client,today=easternDate()){
-  const snapshots=[];
+export async function fetchProductionSnapshots(client,today=easternDate(),{allowPartial=false}={}){
+  const snapshots=[],failures=[];
   for(const source of PRODUCTION_SOURCES){
+    const officeSnapshots=[];
+    try{
     const book=await client.spreadsheets.get({spreadsheetId:source.spreadsheetId,fields:"sheets.properties"},{timeout:30000});
     const tabs=selectProductionTabs(book.data.sheets||[],today);
     if(!tabs.length)throw new Error(`${source.office}: no dated Saturday production tabs found`);
     for(const tab of tabs){
+      try{
       const range=`'${tab.title.replace(/'/g,"''")}'!A:AZ`;
       const response=await client.spreadsheets.values.get({spreadsheetId:source.spreadsheetId,range,valueRenderOption:"UNFORMATTED_VALUE"},{timeout:30000});
       const rows=response.data.values||[];
@@ -73,14 +78,19 @@ export async function fetchProductionSnapshots(client,today=easternDate()){
         for(let i=0;i<rows.length;i++)if(formatted.data.values?.[i]?.[0]!==undefined)rows[i][idColumn]=String(formatted.data.values[i][0]);
       }
       const fileName=`${source.prefix} - ${tab.weekEnd.slice(5,7)}.${tab.weekEnd.slice(8,10)}.${tab.weekEnd.slice(0,4)}.sheet`;
-      const records=parseProductionRows(rows,fileName);
+      const parsed=parseProductionRows(rows,fileName);
+      const records=[...new Map(parsed.map(record=>[repIdentity(source.office,record),record])).values()];
       if(!records.length)throw new Error(`${source.office} / ${tab.title}: no valid reps found; keeping stored production`);
-      snapshots.push({...source,...tab,rows,records});
+      officeSnapshots.push({...source,...tab,rows,records});
+      }catch(error){if(!allowPartial)throw error;failures.push({office:source.office,weekEnd:tab.weekEnd,error:error.message});console.error("[production-import]",source.office,tab.weekEnd,error.message);}
     }
+    snapshots.push(...officeSnapshots);
+    }catch(error){if(!allowPartial)throw error;failures.push({office:source.office,error:error.message});console.error("[production-import]",source.office,error.message);}
   }
-  return snapshots;
+  if(!snapshots.length&&failures.length)throw new Error("All production sources failed: "+failures.map(f=>f.office+": "+f.error).join("; "));
+  snapshots.failures=failures;return snapshots;
 }
-function repIdentity(office,record){return record.repId || "prod-"+crypto.createHash("sha256").update(`${office}|${record.keys.at(-1)}`).digest("hex").slice(0,24);}
+function repIdentity(office,record){return (validRepId(record.repId)?record.repId:"") || "prod-"+crypto.createHash("sha256").update(`${office}|${record.keys.at(-1)}`).digest("hex").slice(0,24);}
 export async function saveProductionSnapshots(connection,snapshots){
   await connection.query("BEGIN");
   try{
@@ -103,11 +113,12 @@ export async function saveProductionSnapshots(connection,snapshots){
 }
 export async function refreshProductionCache(force=false){
   if(!force&&Date.now()-importedAt<60000)return;
-  if(refreshPromise)return refreshPromise;
+  if(refreshPromise){if(!force)return refreshPromise;await refreshPromise;}
   refreshPromise=(async()=>{
     await ensureSchema();
-    const result=await database().query("SELECT records FROM public.production_weeks ORDER BY week_end DESC,office");
-    setProductionLogRecords(result.rows.flatMap(row=>row.records));importedAt=Date.now();
+    const result=await database().query('SELECT office,week_end::text AS "weekEnd",imported_at AS "importedAt",records FROM public.production_weeks ORDER BY week_end DESC,office');
+    cacheStatus=result.rows.map(({office,weekEnd,importedAt})=>({office,weekEnd,importedAt}));
+    setProductionLogRecords(result.rows.flatMap(row=>row.records.map(record=>({...record,office:row.office,weekEnd:row.weekEnd}))));importedAt=Date.now();
   })().finally(()=>{refreshPromise=null});return refreshPromise;
 }
 export async function importProductionSheets(){
@@ -117,11 +128,11 @@ export async function importProductionSheets(){
     await ensureSchema();connection=await database().connect();
     const result=await connection.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked",[LOCK]);locked=result.rows[0].locked;
     if(!locked)return {skipped:true,reason:"another server is importing"};
-    const snapshots=await fetchProductionSnapshots(sheetsClient());
+    const snapshots=await fetchProductionSnapshots(sheetsClient(),easternDate(),{allowPartial:true});
     await saveProductionSnapshots(connection,snapshots);await refreshProductionCache(true);
-    await syncProductionIdentities(connection,snapshots.flatMap(snapshot=>snapshot.records.map(record=>({...record,office:snapshot.office,weekEnd:snapshot.weekEnd}))));
+    await syncProductionIdentities(connection,getProductionLogRecords());
     console.log(`[production-import] Stored ${snapshots.length} office/week snapshots in Supabase`);
-    return {success:true,weeks:snapshots.length,reps:snapshots.reduce((sum,snapshot)=>sum+snapshot.records.length,0)};
+    return {success:true,weeks:snapshots.length,reps:snapshots.reduce((sum,snapshot)=>sum+snapshot.records.length,0),failures:snapshots.failures||[],offices:[...new Set(snapshots.map(s=>s.office))]};
   }finally{
     if(locked)await connection.query("SELECT pg_advisory_unlock(hashtext($1))",[LOCK]).catch(()=>{});
     connection?.release();inFlight=false;
@@ -130,7 +141,7 @@ export async function importProductionSheets(){
 export async function synchronizeRepIdentities(){
   await refreshProductionCache();
   const connection=await database().connect();
-  try{return await syncProductionIdentities(connection,getProductionLogRecords().map(record=>({...record,office:productionOffice(record.sourceFile),weekEnd:record.sourceFile.match(/(\d{4})\.sheet$/)?.[1]+"-"+record.sourceFile.match(/(\d{2})\.(\d{2})\.\d{4}/)?.slice(1).join("-")})));}
+  try{return await syncProductionIdentities(connection,getProductionLogRecords().filter(record=>record.office||productionOffice(record.sourceFile)).map(record=>({...record,office:record.office||productionOffice(record.sourceFile)})));}
   finally{connection.release();}
 }
 export async function closeProductionDatabase(){if(pool)await pool.end();pool=undefined;schemaReady=null;importedAt=0;}

@@ -35,7 +35,7 @@ test("migration never merges offices or ambiguous rep names",()=>{
  const headers=["repKey","repName","office","trainer"];
  const tabs=[{title:"Agents",rows:[headers,["a","John Michael Smith","MADHAV MEHTA","Coach One"],["b","John Avery Smith","MADHAV MEHTA","Coach Two"],["c","John Smith","CANYON TUMAN","Other Office"]]}];
  const result=migrateIdentityRows(tabs,[{office:"MADHAV MEHTA",repId:"R-42",repName:"John Smith",keys:["johnsmith"]}]);
- assert.deepEqual(result.tabs[0].rows.slice(1),tabs[0].rows.slice(1));assert(result.warnings.length>=1);
+ assert.deepEqual(result.tabs[0].rows.slice(1),tabs[0].rows.slice(1).map(row=>[...row,"n/a"]));assert(result.warnings.length>=1);
 });
 
 test("WorkMyT performance follows the unique matching name within its office",()=>{

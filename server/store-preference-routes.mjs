@@ -1,12 +1,12 @@
 import {canonicalOffice,OFFICES} from '../offices.mjs';
 import * as storage from './store-preferences.mjs';
-export function registerStorePreferenceRoutes(app,{requireAdmin,resolveRepLogin,getAgents,expandAgentsFromProduction,getWorkMatchups,catalog,io,today,store=storage}){
+export function registerStorePreferenceRoutes(app,{requireAdmin,resolveRepLogin,resolveSessionUser=session=>resolveRepLogin(session.repId,session.office),getAgents,expandAgentsFromProduction,getWorkMatchups,catalog,io,today,store=storage}){
  const wrap=fn=>async(req,res,next)=>{try{await fn(req,res)}catch(error){next(error)}};
  const scope=req=>{const value=req.query.office||req.body?.office||'ALL';if(value==='ALL')return value;const office=canonicalOffice(value);if(!OFFICES.some(item=>item.name===office))throw Object.assign(new Error('Choose a valid office.'),{status:400});return office};
  app.get('/api/store-preferences',wrap(async(req,res)=>res.json({preferences:await store.listPreferences()})));
  app.put('/api/store-preferences/:repKey',wrap(async(req,res)=>{
   // Resolve the authenticated identity again; never trust a role from the body.
-  const user=await resolveRepLogin(req.user.repId,req.user.office);
+  const user=await resolveSessionUser(req.user);
   const repKey=String(req.params.repKey),office=canonicalOffice(req.body?.office||user.office);
   if(!user.isAdmin&&(repKey!==String(user.repKey)||office!==user.office))return res.status(403).json({error:'You can only edit your own top five stores.'});
   const rep=expandAgentsFromProduction(await getAgents()).find(rep=>String(rep.repKey)===repKey&&canonicalOffice(rep.office)===office);

@@ -9,7 +9,7 @@ test('reps reload only their own daily totals and cannot overwrite another rep',
  const office='MADHAV MEHTA',roster=[{repKey:'rep',repName:'My Rep',office},{repKey:'other',repName:'Other Rep',office}];
  let entries=[{repKey:'rep',repName:'My Rep',date:'2026-10-12',talks:10},{repKey:'other',repName:'Other Rep',date:'2026-10-12',talks:80}],saved;
  const app=express();app.use(express.json());app.use((req,res,next)=>{req.user={repId:req.get('x-user')||'rep',office};next()});
- new Function('app','requestedOffice','getManualNumbers','getAgents','agentsForOffice','resolveRepLogin','easternDateParts','upsertManualNumbers','crypto','sanitizeLiveName','io',source.slice(start,end))(app,req=>req.query.office||req.body?.office||office,async()=>entries,async()=>roster,(agents,office)=>agents.filter(rep=>rep.office===office),async id=>({repKey:id,office,isAdmin:id==='admin'}),date=>({date,day:'Monday'}),async entry=>{saved=entry;return entry},crypto,value=>value,{emit(){}});
+ new Function('app','requestedOffice','getManualNumbers','getAgents','agentsForOffice','resolveSessionUser','easternDateParts','upsertManualNumbers','crypto','sanitizeLiveName','io',source.slice(start,end))(app,req=>req.query.office||req.body?.office||office,async()=>entries,async()=>roster,(agents,office)=>agents.filter(rep=>rep.office===office),async session=>({repKey:session.repId,office,isAdmin:session.repId==='admin'}),date=>({date,day:'Monday'}),async entry=>{saved=entry;return entry},crypto,value=>value,{emit(){}});
  app.use((error,req,res,next)=>res.status(500).json({error:error.message}));
  const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));const base=`http://127.0.0.1:${server.address().port}`;
  try{

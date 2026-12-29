@@ -8,7 +8,7 @@ test('production discovery appends each office once and preserves manual setting
  const original=[{title:'Agents',rows:[h,['stable','Isaac Blawas','KEASEL BROOME','Trainer','Coach','absent','']]}];
  const records=[{office:'KEASEL BROOM',repName:'Blawas, Isaac'},{office:'KEASEL BROOME',repName:'Meghan Hart'},{office:'COLLIN WILHELM',repName:'Emily Davis'},{office:'COLLIN WILLHELM',repName:'Emily Davis'},{office:'COLLIN WILLHELM',repName:'Staffing Assignments'}];
  const result=migrateIdentityRows(original,records),rows=result.tabs[0].rows;
- assert.equal(rows.length,4);assert.deepEqual(rows[1],original[0].rows[1]);
+ assert.equal(rows.length,4);assert.deepEqual(rows[1],[...original[0].rows[1].slice(0,-1),"n/a"]);
  assert.equal(rows[2][2],'KEASEL BROOM');assert.equal(rows[3][2],'COLLIN WILLHELM');
  assert.match(rows[2][0],/^[a-f\d-]{36}$/);assert.equal(rows[2][5],'in');
  assert.deepEqual(migrateIdentityRows(result.tabs,records).tabs,result.tabs);

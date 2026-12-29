@@ -163,7 +163,7 @@ export async function appendAgent(agent) {
   await client.spreadsheets.values.append({
     spreadsheetId, range: `'${agentsTab}'!A:K`, valueInputOption: "RAW",
     insertDataOption: "INSERT_ROWS",
-    requestBody: { values: [AGENT_HEADERS.map(field => agent[field] ?? "")] },
+    requestBody: { values: [(await readTab(agentsTab)).headers.map(field => agent[field] ?? (field==="rep_id"?"n/a":""))] },
   });
   return agent;
 }
@@ -392,8 +392,7 @@ export async function saveStoreMatchups({ date, groups }) {
   await ensureTab(client, storeMatchupsTab, STORE_MATCHUP_HEADERS);
   const updatedAt = new Date().toISOString();
   const rows = storeMatchupRows({ date, groups, updatedAt });
-  await clearEntireTab(client, storeMatchupsTab);
-  await client.spreadsheets.values.update({
+  await client.spreadsheets.values.replace({
     spreadsheetId,
     range: `'${storeMatchupsTab}'!A1`,
     valueInputOption: "RAW",
