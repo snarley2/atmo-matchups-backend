@@ -6,6 +6,7 @@ import pg from "pg";
 import {validRepId} from "./rep-identity.mjs";
 import {syncProductionIdentities} from "./identity-migration.mjs";
 import {PRODUCTION_SOURCES} from "../production-sources.mjs";
+import {openNoctisWorkbook,MAX_EXCEL_BYTES} from "./noctis-workbook.mjs";
 import {parseProductionRows,setProductionLogRecords,getProductionLogRecords,productionOffice} from "./production-csv.mjs";
 
 let pool, schemaReady, refreshPromise, importedAt=0, inFlight, cacheStatus=[];
@@ -79,47 +80,111 @@ export function selectProductionTabs(sheets,today,office){
   const weeks=new Set();return tabs.filter(tab=>{if(weeks.has(tab.weekEnd))return false;weeks.add(tab.weekEnd);return true}).slice(0,noctis?4:2);
 }
 
-function sheetsClient(){
+function productionClients(){
   const keyFile=process.env.GOOGLE_SERVICE_ACCOUNT_FILE||process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const raw=process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
   const credentials=raw?JSON.parse(raw):process.env.GOOGLE_CLIENT_EMAIL&&process.env.GOOGLE_PRIVATE_KEY?{client_email:process.env.GOOGLE_CLIENT_EMAIL,private_key:process.env.GOOGLE_PRIVATE_KEY.replace(/\\n/g,"\n")}:undefined;
-  if(!keyFile&&!credentials)throw new Error("Production imports require a Google service account with read access to the four production workbooks");
-  const auth=new google.auth.GoogleAuth({...keyFile?{keyFile:path.resolve(keyFile)}:{credentials},scopes:["https://www.googleapis.com/auth/spreadsheets.readonly"]});
-  return google.sheets({version:"v4",auth});
+  if(!keyFile&&!credentials){
+    if(process.env.NOCTIS_PRODUCTION_FILE?.trim())return {sheets:null,drive:null};
+    throw new Error("Production imports require a Google service account with read access to the four production workbooks");
+  }
+  const auth=new google.auth.GoogleAuth({...keyFile?{keyFile:path.resolve(keyFile)}:{credentials},scopes:["https://www.googleapis.com/auth/spreadsheets.readonly","https://www.googleapis.com/auth/drive.readonly"]});
+  return {sheets:google.sheets({version:"v4",auth}),drive:google.drive({version:"v3",auth})};
 }
-export async function fetchProductionSnapshots(client,today=easternDate(),{allowPartial=false}={}){
+export function noctisFileId(value){
+  const text=String(value||"").trim();
+  if(!text)return "";
+  let id=text;
+  if(/^https?:\/\//i.test(text)){
+    const url=new URL(text);
+    if(!["drive.google.com","docs.google.com"].includes(url.hostname))throw new Error("Noctis: use a Google Drive or Sheets URL or file ID");
+    id=url.pathname.match(/\/d\/([\w-]+)/)?.[1]||url.searchParams.get("id")||"";
+  }
+  if(!/^[\w-]+$/.test(id))throw new Error("Noctis: invalid Google Drive file ID");
+  return id;
+}
+function recordsForRows(source,tab,rows){
+  const fileName=`${source.prefix} - ${tab.weekEnd.slice(5,7)}.${tab.weekEnd.slice(8,10)}.${tab.weekEnd.slice(0,4)}.sheet`;
+  const parsed=parseProductionRows(rows,fileName);
+  const records=[...new Map(parsed.map(record=>[repIdentity(source.office,record),{...record,office:source.office,weekEnd:tab.weekEnd}])).values()];
+  if(!records.length)throw new Error(`${source.office} / ${tab.title}: no valid reps found; keeping stored production`);
+  return records;
+}
+// A native Google Sheet and a macro-enabled Excel attachment are different
+// resources. Only native Google Sheets can be queried through Sheets v4.
+// Drive alt=media reads the actual XLSM bytes (including its cached cell values).
+async function noctisReader(source,driveClient,env){
+  const localFile=env.NOCTIS_PRODUCTION_FILE?.trim();
+  if(localFile){
+    const file=path.resolve(localFile),stat=await fs.stat(file);
+    if(!stat.isFile()||stat.size>MAX_EXCEL_BYTES)throw new Error("NOCTIS_PRODUCTION_FILE must be an XLSM/XLSX file under 32 MB");
+    return {workbook:openNoctisWorkbook(await fs.readFile(file)),format:"Excel local file"};
+  }
+  if(!driveClient)return {};
+  const fileId=source.spreadsheetId;
+  let meta;
+  try{
+    meta=(await driveClient.files.get({fileId,fields:"id,name,mimeType,size",supportsAllDrives:true},{timeout:30000})).data;
+  }catch(error){
+    // Preserve support for native Sheets even if Drive API is not enabled.
+    // If the file is Excel, the Sheets request will also fail and we report both.
+    return {driveLookupError:error.message};
+  }
+  if(meta.mimeType==="application/vnd.google-apps.spreadsheet")return {};
+  const name=String(meta.name||""),mime=String(meta.mimeType||"").toLowerCase();
+  if(!/\.xls[mx]$/i.test(name)&&!mime.includes("spreadsheetml")&&!mime.includes("macroenabled"))throw new Error("Noctis Drive source is not an XLSM/XLSX workbook or native Google Sheet: "+name);
+  if(Number(meta.size)>MAX_EXCEL_BYTES)throw new Error("Noctis Excel file exceeds the 32 MB import limit");
+  const response=await driveClient.files.get({fileId,alt:"media",supportsAllDrives:true},{responseType:"arraybuffer",timeout:60000});
+  return {workbook:openNoctisWorkbook(response.data),format:"Excel via Drive"};
+}
+async function readSheetsRows(client,source,tab){
+  const sheetTitle=tab.title.replace(/'/g,"''");
+  const response=await client.spreadsheets.values.get({spreadsheetId:source.spreadsheetId,range:`'${sheetTitle}'!A:AZ`,valueRenderOption:"UNFORMATTED_VALUE"},{timeout:30000});
+  const rows=response.data.values||[];
+  const idHeader=rows.find(row=>row.some(cell=>/^rep\s*id$|^agent\s*id$/i.test(String(cell||"").trim())));
+  if(idHeader){
+    const idColumn=idHeader.findIndex(cell=>/^rep\s*id$|^agent\s*id$/i.test(String(cell||"").trim()));
+    let number=idColumn+1,letters="";while(number){number--;letters=String.fromCharCode(65+number%26)+letters;number=Math.floor(number/26);}
+    const formatted=await client.spreadsheets.values.get({spreadsheetId:source.spreadsheetId,range:`'${sheetTitle}'!${letters}:${letters}`,valueRenderOption:"FORMATTED_VALUE"},{timeout:30000});
+    for(let i=0;i<rows.length;i++)if(formatted.data.values?.[i]?.[0]!==undefined)rows[i][idColumn]=String(formatted.data.values[i][0]);
+  }
+  return rows;
+}
+export async function fetchProductionSnapshots(client,today=easternDate(),{allowPartial=false,driveClient,env=process.env}={}){
   const snapshots=[],failures=[];
+  const recordFailure=(source,error,tab)=>{failures.push({office:source.office,...tab?{weekEnd:tab.weekEnd}:{},error:error.message});console.error("[production-import]",source.office,tab?.weekEnd||"",error.message);};
   for(const originalSource of PRODUCTION_SOURCES){
-    // Override only Noctis if its live Google Sheet was replaced. A local
-    // Excel attachment cannot tell us the live Google spreadsheet ID.
-    const override=process.env.NOCTIS_PRODUCTION_SHEET_ID?.trim();
-    const source=originalSource.office==="CANYON TUMAN"&&override?{...originalSource,spreadsheetId:override.match(/\/spreadsheets\/d\/([^/]+)/)?.[1]||override}:originalSource;
-    const officeSnapshots=[];
+    const noctis=originalSource.office==="CANYON TUMAN";
+    let source=originalSource;
     try{
-    const book=await client.spreadsheets.get({spreadsheetId:source.spreadsheetId,fields:"sheets.properties"},{timeout:30000});
-    const tabs=selectProductionTabs(book.data.sheets||[],today,source.office);
-    if(!tabs.length)throw new Error(`${source.office}: no dated production tabs found`);
-    for(const tab of tabs){
-      try{
-      const range=`'${tab.title.replace(/'/g,"''")}'!A:AZ`;
-      const response=await client.spreadsheets.values.get({spreadsheetId:source.spreadsheetId,range,valueRenderOption:"UNFORMATTED_VALUE"},{timeout:30000});
-      const rows=response.data.values||[];
-      const idHeader=rows.find(row=>row.some(cell=>/^rep\s*id$|^agent\s*id$/i.test(String(cell||"").trim())));
-      if(idHeader){
-        const idColumn=idHeader.findIndex(cell=>/^rep\s*id$|^agent\s*id$/i.test(String(cell||"").trim()));
-        let number=idColumn+1,letters="";while(number){number--;letters=String.fromCharCode(65+number%26)+letters;number=Math.floor(number/26);}
-        const formatted=await client.spreadsheets.values.get({spreadsheetId:source.spreadsheetId,range:`'${tab.title.replace(/'/g,"''")}'!${letters}:${letters}`,valueRenderOption:"FORMATTED_VALUE"},{timeout:30000});
-        for(let i=0;i<rows.length;i++)if(formatted.data.values?.[i]?.[0]!==undefined)rows[i][idColumn]=String(formatted.data.values[i][0]);
+      if(noctis){
+        const override=noctisFileId(env.NOCTIS_PRODUCTION_FILE_ID||env.NOCTIS_PRODUCTION_SHEET_ID);
+        if(override)source={...originalSource,spreadsheetId:override};
       }
-      const fileName=`${source.prefix} - ${tab.weekEnd.slice(5,7)}.${tab.weekEnd.slice(8,10)}.${tab.weekEnd.slice(0,4)}.sheet`;
-      const parsed=parseProductionRows(rows,fileName);
-      const records=[...new Map(parsed.map(record=>[repIdentity(source.office,record),record])).values()];
-      if(!records.length)throw new Error(`${source.office} / ${tab.title}: no valid reps found; keeping stored production`);
-      officeSnapshots.push({...source,...tab,rows,records});
-      }catch(error){if(!allowPartial)throw error;failures.push({office:source.office,weekEnd:tab.weekEnd,error:error.message});console.error("[production-import]",source.office,tab.weekEnd,error.message);}
-    }
-    snapshots.push(...officeSnapshots);
-    }catch(error){if(!allowPartial)throw error;failures.push({office:source.office,error:error.message});console.error("[production-import]",source.office,error.message);}
+      const {workbook,driveLookupError,format="Google Sheets"}=noctis?await noctisReader(source,driveClient,env):{};
+      let sheets;
+      if(workbook)sheets=workbook.sheets;
+      else{
+        try{
+          if(!client)throw new Error("Google service account is not configured");
+          const book=await client.spreadsheets.get({spreadsheetId:source.spreadsheetId,fields:"sheets.properties"},{timeout:30000});
+          sheets=book.data.sheets||[];
+        }catch(error){
+          if(driveLookupError)throw new Error(`Drive file lookup failed: ${driveLookupError}; Sheets lookup failed: ${error.message}. For XLSM, enable Google Drive API, share the file with the service account, and set NOCTIS_PRODUCTION_FILE_ID to its live Drive file ID.`);
+          throw error;
+        }
+      }
+      const tabs=selectProductionTabs(sheets,today,source.office);
+      if(!tabs.length)throw new Error(`${source.office}: no dated production tabs found`);
+      for(const tab of tabs){
+        try{
+          const rows=workbook?workbook.readRows(tab.sheetId):await readSheetsRows(client,source,tab);
+          const records=recordsForRows(source,tab,rows);
+          snapshots.push({...source,...tab,format,rows,records});
+          if(noctis)console.log(`[production-import] CANYON TUMAN / ${tab.title} (${tab.weekEnd}): ${records.length} reps from ${format}`);
+        }catch(error){if(!allowPartial)throw error;recordFailure(source,error,tab);}
+      }
+    }catch(error){if(!allowPartial)throw error;recordFailure(source,error);}
   }
   if(!snapshots.length&&failures.length)throw new Error("All production sources failed: "+failures.map(f=>f.office+": "+f.error).join("; "));
   snapshots.failures=failures;return snapshots;
@@ -162,7 +227,8 @@ export async function importProductionSheets(){
     await ensureSchema();connection=await database().connect();
     const result=await connection.query("SELECT pg_try_advisory_lock(hashtext($1)) AS locked",[LOCK]);locked=result.rows[0].locked;
     if(!locked)return {skipped:true,reason:"another server is importing"};
-    const snapshots=await fetchProductionSnapshots(sheetsClient(),easternDate(),{allowPartial:true});
+    const {sheets,drive}=productionClients();
+    const snapshots=await fetchProductionSnapshots(sheets,easternDate(),{allowPartial:true,driveClient:drive});
     await saveProductionSnapshots(connection,snapshots);await refreshProductionCache(true);
     await syncProductionIdentities(connection,getProductionLogRecords());
     console.log(`[production-import] Stored ${snapshots.length} office/week snapshots in Supabase`);
